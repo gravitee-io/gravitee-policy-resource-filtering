@@ -26,7 +26,9 @@ import io.gravitee.policy.api.annotations.OnRequest;
 import io.gravitee.policy.resourcefiltering.PathNormalizer;
 import io.gravitee.policy.resourcefiltering.configuration.Resource;
 import io.gravitee.policy.resourcefiltering.configuration.ResourceFilteringPolicyConfiguration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import org.springframework.util.AntPathMatcher;
 import org.springframework.util.PathMatcher;
 
@@ -40,7 +42,39 @@ public class ResourceFilteringPolicyV3 {
     protected static final String RESOURCE_FILTERING_FORBIDDEN = "RESOURCE_FILTERING_FORBIDDEN";
     protected static final String RESOURCE_FILTERING_METHOD_NOT_ALLOWED = "RESOURCE_FILTERING_METHOD_NOT_ALLOWED";
 
+    protected enum Rejection {
+        FORBIDDEN(RESOURCE_FILTERING_FORBIDDEN, HttpStatusCode.FORBIDDEN_403, "You're not allowed to access this resource"),
+        METHOD_NOT_ALLOWED(
+            RESOURCE_FILTERING_METHOD_NOT_ALLOWED,
+            HttpStatusCode.METHOD_NOT_ALLOWED_405,
+            "Method not allowed while accessing this resource"
+        );
+
+        private final String key;
+        private final int statusCode;
+        private final String message;
+
+        Rejection(String key, int statusCode, String message) {
+            this.key = key;
+            this.statusCode = statusCode;
+            this.message = message;
+        }
+
+        public String key() {
+            return key;
+        }
+
+        public int statusCode() {
+            return statusCode;
+        }
+
+        public String message() {
+            return message;
+        }
+    }
+
     protected final ResourceFilteringPolicyConfiguration configuration;
+    private final PathMatcher pathMatcher = new AntPathMatcher();
 
     public ResourceFilteringPolicyV3(ResourceFilteringPolicyConfiguration configuration) {
         this.configuration = configuration;
@@ -48,53 +82,97 @@ public class ResourceFilteringPolicyV3 {
 
     @OnRequest
     public void onRequest(Request request, Response response, PolicyChain policyChain) {
-        final AntPathMatcher pathMatcher = new AntPathMatcher();
-
-        String path = request.path();
-        if (configuration.isNormalizeRequestPath()) {
-            path = PathNormalizer.normalize(path, configuration.isDecodeEncodedSlash());
-        }
-
-        if (!match(true, request.contextPath(), configuration.getWhitelist(), request.method(), pathMatcher, path)) {
-            if (methodMismatch(true, request.contextPath(), configuration.getWhitelist(), request.method(), pathMatcher, path)) {
-                failedOnMethod(request, policyChain);
-            } else {
-                failedOnPath(request, policyChain);
-            }
-            return;
-        } else if (match(false, request.contextPath(), configuration.getBlacklist(), request.method(), pathMatcher, path)) {
-            if (methodMismatch(false, request.contextPath(), configuration.getBlacklist(), request.method(), pathMatcher, path)) {
-                failedOnMethod(request, policyChain);
-            } else {
-                failedOnPath(request, policyChain);
-            }
-
-            return;
-        }
-
-        policyChain.doNext(request, response);
-    }
-
-    private void failedOnMethod(Request request, PolicyChain policyChain) {
-        policyChain.failWith(
-            PolicyResult.failure(
-                RESOURCE_FILTERING_METHOD_NOT_ALLOWED,
-                HttpStatusCode.METHOD_NOT_ALLOWED_405,
-                "Method not allowed while accessing this resource",
-                Maps.<String, Object>builder().put("path", request.path()).put("method", request.method()).build()
-            )
+        evaluate(request.contextPath(), request.method(), request.path()).ifPresentOrElse(
+            rejection ->
+                policyChain.failWith(
+                    PolicyResult.failure(
+                        rejection.key(),
+                        rejection.statusCode(),
+                        rejection.message(),
+                        Maps.<String, Object>builder().put("path", request.path()).put("method", request.method()).build()
+                    )
+                ),
+            () -> policyChain.doNext(request, response)
         );
     }
 
-    private void failedOnPath(Request request, PolicyChain policyChain) {
-        policyChain.failWith(
-            PolicyResult.failure(
-                RESOURCE_FILTERING_FORBIDDEN,
-                HttpStatusCode.FORBIDDEN_403,
-                "You're not allowed to access this resource",
-                Maps.<String, Object>builder().put("path", request.path()).put("method", request.method()).build()
-            )
-        );
+    /**
+     * Evaluate the request path against the whitelist and the blacklist, both with and without its
+     * path parameters: the request is rejected as soon as one of these paths is.
+     */
+    protected Optional<Rejection> evaluate(String contextPath, HttpMethod method, String requestPath) {
+        final List<Resource> whitelist = configuration.getWhitelist();
+        final List<Resource> blacklist = configuration.getBlacklist();
+        final String path = configuration.isNormalizeRequestPath()
+            ? PathNormalizer.normalize(requestPath, configuration.isDecodeEncodedSlash())
+            : requestPath;
+
+        final Optional<Rejection> rejection = evaluate(contextPath, method, whitelist, blacklist, path);
+        if (rejection.isPresent()) {
+            return rejection;
+        }
+
+        final List<String> pathsWithoutParameters = withoutPathParameters(requestPath)
+            .stream()
+            .filter(pathWithoutParameters -> !pathWithoutParameters.equals(path))
+            .toList();
+        if (pathsWithoutParameters.isEmpty()) {
+            return Optional.empty();
+        }
+
+        final List<Resource> completedWhitelist = completeWhitelist(whitelist);
+        return pathsWithoutParameters
+            .stream()
+            .flatMap(pathWithoutParameters -> evaluate(contextPath, method, completedWhitelist, blacklist, pathWithoutParameters).stream())
+            .findFirst();
+    }
+
+    private List<String> withoutPathParameters(String requestPath) {
+        return configuration.isNormalizeRequestPath()
+            ? PathNormalizer.normalizeWithoutPathParameters(requestPath, configuration.isDecodeEncodedSlash())
+            : PathNormalizer.resolveWithoutPathParameters(requestPath);
+    }
+
+    private Optional<Rejection> evaluate(
+        String contextPath,
+        HttpMethod method,
+        List<Resource> whitelist,
+        List<Resource> blacklist,
+        String path
+    ) {
+        if (!match(true, contextPath, whitelist, method, pathMatcher, path)) {
+            return Optional.of(
+                methodMismatch(true, contextPath, whitelist, method, pathMatcher, path) ? Rejection.METHOD_NOT_ALLOWED : Rejection.FORBIDDEN
+            );
+        }
+        if (match(false, contextPath, blacklist, method, pathMatcher, path)) {
+            return Optional.of(
+                methodMismatch(false, contextPath, blacklist, method, pathMatcher, path)
+                    ? Rejection.METHOD_NOT_ALLOWED
+                    : Rejection.FORBIDDEN
+            );
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Complete the whitelist so that a rule written with path parameters (/products;*) still allows the
+     * path it targets once the parameters are removed from that path.
+     */
+    private static List<Resource> completeWhitelist(List<Resource> whitelist) {
+        if (whitelist == null) {
+            return List.of();
+        }
+        final List<Resource> resources = new ArrayList<>(whitelist);
+        for (Resource resource : whitelist) {
+            if (resource.getPattern() != null && resource.getPattern().contains(";")) {
+                final Resource withoutPathParameters = new Resource();
+                withoutPathParameters.setPattern(PathNormalizer.removePathParameters(resource.getPattern()));
+                withoutPathParameters.setMethods(resource.getMethods());
+                resources.add(withoutPathParameters);
+            }
+        }
+        return resources;
     }
 
     protected static boolean match(

@@ -15,15 +15,12 @@
  */
 package io.gravitee.policy.resourcefiltering;
 
-import io.gravitee.common.http.HttpStatusCode;
-import io.gravitee.gateway.api.ExecutionContext;
 import io.gravitee.gateway.reactive.api.ExecutionFailure;
 import io.gravitee.gateway.reactive.api.context.http.HttpPlainExecutionContext;
 import io.gravitee.gateway.reactive.api.policy.http.HttpPolicy;
 import io.gravitee.policy.resourcefiltering.configuration.ResourceFilteringPolicyConfiguration;
 import io.gravitee.policy.v3.resourcefiltering.ResourceFilteringPolicyV3;
 import io.reactivex.rxjava3.core.Completable;
-import org.springframework.util.AntPathMatcher;
 
 /**
  * @author David BRASSELY (david.brassely at graviteesource.com)
@@ -43,44 +40,12 @@ public class ResourceFilteringPolicy extends ResourceFilteringPolicyV3 implement
 
     @Override
     public Completable onRequest(HttpPlainExecutionContext ctx) {
-        return Completable.defer(() -> {
-            final AntPathMatcher pathMatcher = new AntPathMatcher();
-            String path = ctx.request().path();
-            if (configuration.isNormalizeRequestPath()) {
-                path = PathNormalizer.normalize(path, configuration.isDecodeEncodedSlash());
-            }
-            final String contextPath = ctx.request().contextPath();
-            final io.gravitee.common.http.HttpMethod method = ctx.request().method();
-
-            if (!match(true, contextPath, configuration.getWhitelist(), method, pathMatcher, path)) {
-                if (methodMismatch(true, contextPath, configuration.getWhitelist(), method, pathMatcher, path)) {
-                    return ctx.interruptWith(
-                        new ExecutionFailure(HttpStatusCode.METHOD_NOT_ALLOWED_405)
-                            .key(RESOURCE_FILTERING_METHOD_NOT_ALLOWED)
-                            .message("Method not allowed while accessing this resource")
-                    );
-                }
-                return ctx.interruptWith(
-                    new ExecutionFailure(HttpStatusCode.FORBIDDEN_403)
-                        .key(RESOURCE_FILTERING_FORBIDDEN)
-                        .message("You're not allowed to access this resource")
-                );
-            } else if (match(false, contextPath, configuration.getBlacklist(), method, pathMatcher, path)) {
-                if (methodMismatch(false, contextPath, configuration.getBlacklist(), method, pathMatcher, path)) {
-                    return ctx.interruptWith(
-                        new ExecutionFailure(HttpStatusCode.METHOD_NOT_ALLOWED_405)
-                            .key(RESOURCE_FILTERING_METHOD_NOT_ALLOWED)
-                            .message("Method not allowed while accessing this resource")
-                    );
-                }
-                return ctx.interruptWith(
-                    new ExecutionFailure(HttpStatusCode.FORBIDDEN_403)
-                        .key(RESOURCE_FILTERING_FORBIDDEN)
-                        .message("You're not allowed to access this resource")
-                );
-            }
-
-            return Completable.complete();
-        });
+        return Completable.defer(() ->
+            evaluate(ctx.request().contextPath(), ctx.request().method(), ctx.request().path())
+                .map(rejection ->
+                    ctx.interruptWith(new ExecutionFailure(rejection.statusCode()).key(rejection.key()).message(rejection.message()))
+                )
+                .orElseGet(Completable::complete)
+        );
     }
 }

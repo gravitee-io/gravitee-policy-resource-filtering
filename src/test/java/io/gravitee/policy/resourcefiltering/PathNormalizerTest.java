@@ -17,8 +17,14 @@ package io.gravitee.policy.resourcefiltering;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class PathNormalizerTest {
 
@@ -128,5 +134,82 @@ class PathNormalizerTest {
         // %2F becomes /, dot segments are then resolved, revealing the bypass attempt:
         // /api/users/alice/../admin -> /api/users/admin
         assertEquals("/api/users/admin", PathNormalizer.normalize("/api/users/alice%2F..%2Fadmin", true));
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+        {
+            "/admin/users,/admin/users",
+            "/admin;x/users,/admin/users",
+            "/admin;a=1;b=2/users;c,/admin/users",
+            "/admin;a%2Fb/users,/admin/users",
+            "/admin/users/;x,/admin/users/",
+            "/;x,/",
+        }
+    )
+    void should_remove_path_parameters(String path, String expected) {
+        assertEquals(expected, PathNormalizer.removePathParameters(path));
+    }
+
+    @Test
+    void should_return_null_when_removing_path_parameters_of_null_path() {
+        assertNull(PathNormalizer.removePathParameters(null));
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    void should_return_no_path_when_normalizing_missing_path_without_path_parameters(String path) {
+        assertEquals(List.of(), PathNormalizer.normalizeWithoutPathParameters(path, false));
+    }
+
+    @Test
+    void should_return_path_without_path_parameters_before_and_after_resolving_it() {
+        assertEquals(List.of("/public/../admin/%61", "/admin/%61"), PathNormalizer.resolveWithoutPathParameters("/public/..;x/admin/%61"));
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = { "/public/../admin", "/public//admin", "/public/admin%3Bx" })
+    void should_not_resolve_path_that_has_no_path_parameters(String path) {
+        assertEquals(List.of(), PathNormalizer.resolveWithoutPathParameters(path));
+    }
+
+    @Test
+    void should_keep_path_parameters_by_default() {
+        assertEquals("/products;color=red/1", PathNormalizer.normalize("/products;color=red/1"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+        {
+            "/;x/admin/users,/admin/users",
+            "/admi%6e;x/users,/admin/users",
+            "/admin%3Bx/users,/admin/users",
+            "/public/..;/admin/users,/admin/users",
+            "/public/%2e%2e;x/admin/users,/admin/users",
+            "/public/a/..;/../admin/users,/admin/users",
+            "/admin;a/;b/../users,/admin/users",
+            "/admin;a%2Fb/users,/admin/users",
+            "/users/alice%2Fbob;x,/users/alice%2Fbob",
+        }
+    )
+    void should_normalize_without_path_parameters(String path, String expected) {
+        assertTrue(PathNormalizer.normalizeWithoutPathParameters(path, false).contains(expected));
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "/admin;a%2Fb/users,/admin/users", "/public/..;a%2Fb/admin/users,/admin/users", "/admin%2Fusers;x,/admin/users" })
+    void should_normalize_without_path_parameters_when_encoded_slashes_are_decoded(String path, String expected) {
+        assertTrue(PathNormalizer.normalizeWithoutPathParameters(path, true).contains(expected));
+    }
+
+    @Test
+    void should_return_single_path_when_there_are_no_path_parameters() {
+        assertEquals(List.of("/admin/users"), PathNormalizer.normalizeWithoutPathParameters("/admi%6e//users", false));
+    }
+
+    @Test
+    void should_remove_path_parameters_before_decoding_after_decoding_and_both() {
+        assertEquals(List.of("/a/b;y/c", "/a/d/b/c", "/a/b/c"), PathNormalizer.normalizeWithoutPathParameters("/a;x%2Fd/b%3By/c", true));
     }
 }

@@ -17,7 +17,9 @@ package io.gravitee.policy.resourcefiltering;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.any;
 import static com.github.tomakehurst.wiremock.client.WireMock.anyUrl;
+import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.ok;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.gravitee.apim.gateway.tests.sdk.AbstractPolicyTest;
@@ -38,6 +40,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -106,12 +109,44 @@ public class ResourceFilteringPolicyPathNormalizationV4IntegrationTest {
 
             callAndExpect(client, path, 403);
         }
+
+        @ParameterizedTest
+        @ValueSource(
+            strings = {
+                "/echo/admin;x/test/foo/bar",
+                "/echo/admin/test;x=1/foo/bar",
+                "/echo/;x/admin/test/foo/bar",
+                "/echo/admin/foo/..;/test/foo/bar",
+            }
+        )
+        void should_block_blacklisted_paths_with_path_parameters(String path, HttpClient client) {
+            wiremock.stubFor(any(anyUrl()).willReturn(ok("response from backend")));
+
+            callAndExpect(client, path, 403);
+        }
+
+        @Test
+        void should_forward_path_parameters_to_the_backend(HttpClient client) {
+            wiremock.stubFor(any(anyUrl()).willReturn(ok("response from backend")));
+
+            callAndExpect(client, "/echo/products;color=red/1", 200);
+
+            wiremock.verify(getRequestedFor(urlEqualTo("/endpoint/products;color=red/1")));
+        }
     }
 
     @Nested
     @GatewayTest
     @DeployApi("/apis/v4/api-normalize-enabled.json")
     class WhenNormalizationIsEnabled extends BaseTest {
+
+        @ParameterizedTest
+        @ValueSource(strings = { "/echo/admi%6e;x/test/foo/bar", "/echo/public/..;/admin/test/foo/bar" })
+        void should_block_blacklisted_paths_with_path_parameters(String path, HttpClient client) {
+            wiremock.stubFor(any(anyUrl()).willReturn(ok("response from backend")));
+
+            callAndExpect(client, path, 403);
+        }
 
         @ParameterizedTest
         @ValueSource(strings = { "/echo/admi%6e/test/foo/bar", "/echo/admin//test/foo/bar", "/echo/admin/./test/foo/bar" })
