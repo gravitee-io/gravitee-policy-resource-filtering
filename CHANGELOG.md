@@ -1,3 +1,10 @@
+## [2.0.4](https://github.com/gravitee-io/gravitee-policy-resource-filtering/compare/2.0.3...2.0.4) (2026-12-18)
+
+
+### Bug Fixes
+
+* make request path evaluation consistent ([#75](https://github.com/gravitee-io/gravitee-policy-resource-filtering/issues/75)) ([cd72bfd](https://github.com/gravitee-io/gravitee-policy-resource-filtering/commit/cd72bfdce30bdfe2a88a9bd2d3b2f7e2dbf93941))
+
 ## [2.0.3](https://github.com/gravitee-io/gravitee-policy-resource-filtering/compare/2.0.2...2.0.3) (2026-10-06)
 
 
