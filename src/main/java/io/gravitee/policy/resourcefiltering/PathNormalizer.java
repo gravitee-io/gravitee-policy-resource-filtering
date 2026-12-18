@@ -17,11 +17,17 @@ package io.gravitee.policy.resourcefiltering;
 
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Normalizes URL paths to prevent bypass via encoding tricks.
  */
 public final class PathNormalizer {
+
+    private static final Pattern PATH_PARAMETERS = Pattern.compile(";[^/]*");
+    private static final Pattern PATH_PARAMETERS_DELIMITER = Pattern.compile(";|%3[Bb]");
 
     private PathNormalizer() {}
 
@@ -53,12 +59,61 @@ public final class PathNormalizer {
             return path;
         }
 
-        String toDecode = decodeEncodedSlash ? path : protectEncodedSlashes(path);
-        String decoded = URLDecoder.decode(toDecode, StandardCharsets.UTF_8);
-        decoded = decoded.replaceAll("/+", "/");
-        decoded = removeDotSegments(decoded);
+        return collapseAndResolve(decode(path, decodeEncodedSlash));
+    }
 
-        return decoded;
+    /**
+     * Same as {@link #normalize(String, boolean)}, without the parameters of the path segments. The
+     * result depends on whether they are removed before decoding (a servlet container), after decoding
+     * or after normalization (a proxy doing it in front of the container), or both before and after
+     * decoding, so every one of these paths is returned.
+     */
+    public static List<String> normalizeWithoutPathParameters(String path, boolean decodeEncodedSlash) {
+        if (path == null || path.isEmpty()) {
+            return List.of();
+        }
+        if (!PATH_PARAMETERS_DELIMITER.matcher(path).find()) {
+            return List.of(normalize(path, decodeEncodedSlash));
+        }
+
+        final String removedBeforeDecoding = decode(removePathParameters(path), decodeEncodedSlash);
+        final String removedAfterDecoding = removePathParameters(decode(path, decodeEncodedSlash));
+        final String removedBeforeAndAfterDecoding = removePathParameters(removedBeforeDecoding);
+        final String removedAfterNormalization = removePathParameters(normalize(path, decodeEncodedSlash));
+
+        return Stream.of(removedBeforeDecoding, removedAfterDecoding, removedBeforeAndAfterDecoding, removedAfterNormalization)
+            .map(PathNormalizer::collapseAndResolve)
+            .distinct()
+            .toList();
+    }
+
+    /**
+     * Remove the parameters of every path segment (/a;x=1/b;y → /a/b), see RFC 3986 §3.3.
+     */
+    public static String removePathParameters(String path) {
+        return path == null ? null : PATH_PARAMETERS.matcher(path).replaceAll("");
+    }
+
+    /**
+     * Without decoding the path, remove the parameters of its segments, then resolve the dot segments
+     * they were hiding (/a/..;x/b → /b). Both paths are returned, or none when there is no parameter to
+     * remove: resolving the other paths is up to {@link #normalize(String, boolean)}.
+     */
+    public static List<String> resolveWithoutPathParameters(String path) {
+        if (path == null || path.indexOf(';') < 0) {
+            return List.of();
+        }
+
+        final String withoutPathParameters = removePathParameters(path);
+        return Stream.of(withoutPathParameters, collapseAndResolve(withoutPathParameters)).distinct().toList();
+    }
+
+    private static String decode(String path, boolean decodeEncodedSlash) {
+        return URLDecoder.decode(decodeEncodedSlash ? path : protectEncodedSlashes(path), StandardCharsets.UTF_8);
+    }
+
+    private static String collapseAndResolve(String path) {
+        return removeDotSegments(path.replaceAll("/+", "/"));
     }
 
     /**

@@ -18,6 +18,7 @@ package io.gravitee.policy.v3.resourcefiltering;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -32,9 +33,13 @@ import io.gravitee.policy.resourcefiltering.configuration.ResourceFilteringPolic
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -493,5 +498,80 @@ class ResourceFilteringPolicyV3Test {
         resourceFilteringPolicy.onRequest(request, response, policyChain);
 
         verify(policyChain).doNext(request, response);
+    }
+
+    // --- Path parameters tests ---
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = {
+            "/admin;x/users", "/admin;/users", "/admin;a=1;b=2/users", "/;x/admin/users", "/admin/users;x", "/public/..;/admin/users",
+        }
+    )
+    void should_reject_blacklisted_path_with_path_parameters(String path) {
+        when(resourceFilteringPolicyConfiguration.getBlacklist()).thenReturn(resources("/admin/users"));
+        when(request.path()).thenReturn(path);
+        when(request.contextPath()).thenReturn("/");
+
+        resourceFilteringPolicy.onRequest(request, response, policyChain);
+
+        verify(policyChain).failWith(argThat(result -> result.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "/admi%6e;x/users", "/admin%3Bx/users", "/public/..;/admin/users", "/admin;a/..%3B/../users" })
+    void should_reject_blacklisted_path_with_path_parameters_when_normalized(String path) {
+        when(resourceFilteringPolicyConfiguration.getBlacklist()).thenReturn(resources("/admin/users"));
+        when(resourceFilteringPolicyConfiguration.isNormalizeRequestPath()).thenReturn(true);
+        when(request.path()).thenReturn(path);
+        when(request.contextPath()).thenReturn("/");
+
+        resourceFilteringPolicy.onRequest(request, response, policyChain);
+
+        verify(policyChain).failWith(argThat(result -> result.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @Test
+    void should_reject_with_405_blacklisted_method_on_path_with_path_parameters() {
+        List<Resource> blacklist = resources("/items/*");
+        blacklist.getFirst().setMethods(List.of(HttpMethod.DELETE));
+        when(resourceFilteringPolicyConfiguration.getBlacklist()).thenReturn(blacklist);
+        when(request.path()).thenReturn("/items;x/1");
+        when(request.contextPath()).thenReturn("/");
+        when(request.method()).thenReturn(HttpMethod.DELETE);
+
+        resourceFilteringPolicy.onRequest(request, response, policyChain);
+
+        verify(policyChain).failWith(argThat(result -> result.statusCode() == HttpStatusCode.METHOD_NOT_ALLOWED_405));
+    }
+
+    @Test
+    void should_reject_path_leaving_whitelist_through_dot_segment_with_path_parameters_when_normalized() {
+        when(resourceFilteringPolicyConfiguration.getWhitelist()).thenReturn(resources("/public/**"));
+        when(resourceFilteringPolicyConfiguration.isNormalizeRequestPath()).thenReturn(true);
+        when(request.path()).thenReturn("/public/..;/admin/users");
+        when(request.contextPath()).thenReturn("/");
+
+        resourceFilteringPolicy.onRequest(request, response, policyChain);
+
+        verify(policyChain).failWith(argThat(result -> result.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "/products/**,/products/1;color=red", "/products;*,/products;color=red" })
+    void should_allow_whitelisted_path_with_path_parameters(String pattern, String path) {
+        when(resourceFilteringPolicyConfiguration.getWhitelist()).thenReturn(resources(pattern));
+        when(request.path()).thenReturn(path);
+        when(request.contextPath()).thenReturn("/");
+
+        resourceFilteringPolicy.onRequest(request, response, policyChain);
+
+        verify(policyChain).doNext(request, response);
+    }
+
+    private static List<Resource> resources(String pattern) {
+        Resource resource = new Resource();
+        resource.setPattern(pattern);
+        return List.of(resource);
     }
 }

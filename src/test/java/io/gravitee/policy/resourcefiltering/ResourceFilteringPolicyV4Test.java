@@ -31,9 +31,13 @@ import io.reactivex.rxjava3.core.Completable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -339,5 +343,189 @@ class ResourceFilteringPolicyV4Test {
         when(request.contextPath()).thenReturn("/");
 
         policy.onRequest(ctx).test().assertComplete();
+    }
+
+    // --- Path parameters tests ---
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = {
+            "/admin;x/users",
+            "/admin;/users",
+            "/admin;a=1;b=2/users",
+            "/admin;a%2Fb/users",
+            "/;x/admin/users",
+            "/admin/;x/users",
+            "/admin/users;x",
+            "/admin;x/users;y",
+            "/public/..;/admin/users",
+            "/public/..;x=1/admin/users",
+        }
+    )
+    void should_reject_blacklisted_path_with_path_parameters(String path) {
+        when(configuration.getBlacklist()).thenReturn(resources("/admin/users"));
+        when(request.path()).thenReturn(path);
+        when(request.contextPath()).thenReturn("/");
+
+        policy.onRequest(ctx).test().assertError(InterruptedException.class);
+
+        verify(ctx).interruptWith(argThat(failure -> failure.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = {
+            "/admin;x/users",
+            "/admi%6e;x/users",
+            "/admin%3Bx/users",
+            "/public/..;/admin/users",
+            "/public/..;x=1/admin/users",
+            "/public/%2e%2e;x/admin/users",
+            "/public/a/..;/../admin/users",
+            "/public/a/..%3B/../admin/users",
+            "/admin;a/..%3B/../users",
+            "/admin;a/.%3B/../users",
+            "/admin;a/;b/../users",
+            "/admin/.;x/users",
+        }
+    )
+    void should_reject_blacklisted_path_with_path_parameters_when_normalized(String path) {
+        when(configuration.getBlacklist()).thenReturn(resources("/admin/users"));
+        when(configuration.isNormalizeRequestPath()).thenReturn(true);
+        when(request.path()).thenReturn(path);
+        when(request.contextPath()).thenReturn("/");
+
+        policy.onRequest(ctx).test().assertError(InterruptedException.class);
+
+        verify(ctx).interruptWith(argThat(failure -> failure.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = {
+            "/admin;x/users",
+            "/admin;a%2Fb/users",
+            "/admin%2Fusers;x",
+            "/public/..;a%2Fb/admin/users",
+            "/admin;a/..%3B/../users",
+            "/;%2Fadmin/users",
+        }
+    )
+    void should_reject_blacklisted_path_with_path_parameters_when_encoded_slashes_are_decoded(String path) {
+        when(configuration.getBlacklist()).thenReturn(resources("/admin/users"));
+        when(configuration.isNormalizeRequestPath()).thenReturn(true);
+        when(configuration.isDecodeEncodedSlash()).thenReturn(true);
+        when(request.path()).thenReturn(path);
+        when(request.contextPath()).thenReturn("/");
+
+        policy.onRequest(ctx).test().assertError(InterruptedException.class);
+
+        verify(ctx).interruptWith(argThat(failure -> failure.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @Test
+    void should_reject_path_below_blacklisted_one_when_encoded_parameter_delimiter_is_literal() {
+        when(configuration.getBlacklist()).thenReturn(resources("/admin/**"));
+        when(configuration.isNormalizeRequestPath()).thenReturn(true);
+        when(request.path()).thenReturn("/admin;a/..%3B/users");
+        when(request.contextPath()).thenReturn("/");
+
+        policy.onRequest(ctx).test().assertError(InterruptedException.class);
+
+        verify(ctx).interruptWith(argThat(failure -> failure.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @Test
+    void should_reject_with_405_blacklisted_method_on_path_with_path_parameters() {
+        List<Resource> blacklist = resources("/items/*");
+        blacklist.getFirst().setMethods(List.of(HttpMethod.DELETE));
+        when(configuration.getBlacklist()).thenReturn(blacklist);
+        when(request.path()).thenReturn("/items;x/1");
+        when(request.contextPath()).thenReturn("/");
+        when(request.method()).thenReturn(HttpMethod.DELETE);
+
+        policy.onRequest(ctx).test().assertError(InterruptedException.class);
+
+        verify(ctx).interruptWith(argThat(failure -> failure.statusCode() == HttpStatusCode.METHOD_NOT_ALLOWED_405));
+    }
+
+    @Test
+    void should_reject_path_leaving_whitelist_once_path_parameters_are_ignored() {
+        when(configuration.getWhitelist()).thenReturn(resources("/files/*.json"));
+        when(request.path()).thenReturn("/files/secret;.json");
+        when(request.contextPath()).thenReturn("/");
+
+        policy.onRequest(ctx).test().assertError(InterruptedException.class);
+
+        verify(ctx).interruptWith(argThat(failure -> failure.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void should_reject_path_leaving_whitelist_through_dot_segment_with_path_parameters(boolean normalizeRequestPath) {
+        when(configuration.getWhitelist()).thenReturn(resources("/public/**"));
+        when(configuration.isNormalizeRequestPath()).thenReturn(normalizeRequestPath);
+        when(request.path()).thenReturn("/public/..;/admin/users");
+        when(request.contextPath()).thenReturn("/");
+
+        policy.onRequest(ctx).test().assertError(InterruptedException.class);
+
+        verify(ctx).interruptWith(argThat(failure -> failure.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "/products,/products;color=red", "/products/**,/products;color=red/1", "/products;*,/products" })
+    void should_not_extend_whitelist_to_path_parameters(String pattern, String path) {
+        when(configuration.getWhitelist()).thenReturn(resources(pattern));
+        when(request.path()).thenReturn(path);
+        when(request.contextPath()).thenReturn("/");
+
+        policy.onRequest(ctx).test().assertError(InterruptedException.class);
+
+        verify(ctx).interruptWith(argThat(failure -> failure.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @Test
+    void should_still_reject_path_matching_blacklist_pattern_with_path_parameters() {
+        when(configuration.getBlacklist()).thenReturn(resources("/**/*;*/**"));
+        when(request.path()).thenReturn("/products;color=red/1");
+        when(request.contextPath()).thenReturn("/");
+
+        policy.onRequest(ctx).test().assertError(InterruptedException.class);
+
+        verify(ctx).interruptWith(argThat(failure -> failure.statusCode() == HttpStatusCode.FORBIDDEN_403));
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+        {
+            "/products/**,/products/1;color=red",
+            "/products;*,/products;color=red",
+            "/products;*/**,/products;color=red/1",
+            "/users/{id:[^;]+}/**,/users/1/orders;v=1",
+            "/files/a%20b/**,/files/a%20b/1;v=1",
+        }
+    )
+    void should_allow_whitelisted_path_with_path_parameters(String pattern, String path) {
+        when(configuration.getWhitelist()).thenReturn(resources(pattern));
+        when(request.path()).thenReturn(path);
+        when(request.contextPath()).thenReturn("/");
+
+        policy.onRequest(ctx).test().assertComplete();
+    }
+
+    @Test
+    void should_allow_path_with_path_parameters_outside_of_blacklist() {
+        when(configuration.getBlacklist()).thenReturn(resources("/admin/**"));
+        when(request.path()).thenReturn("/products;color=red/1");
+        when(request.contextPath()).thenReturn("/");
+
+        policy.onRequest(ctx).test().assertComplete();
+    }
+
+    private static List<Resource> resources(String pattern) {
+        Resource resource = new Resource();
+        resource.setPattern(pattern);
+        return List.of(resource);
     }
 }
